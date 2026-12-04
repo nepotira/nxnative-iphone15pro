@@ -397,10 +397,15 @@ void crash_thread_init(void);
 void guest_thread_init(void);   // thread.c: the single place that sets the per-thread TSD slots (x18, TLS, TLR)
 void guest_thread_set_id(uint64_t id);   // thread.c: the thread's ID in its TLR
 void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and the stack its SVCs run on
-// Switch priority → QoS class (DM_QOS_MAP=1; off by default until a phone A/B shows it saves power without dropping frames). Otherwise every guest thread runs at user-interactive
+// Switch priority → QoS class (DM_QOS_MAP=1; set by default in dm/ios/Sources/main.m on iOS). Otherwise every guest thread runs at user-interactive
 // whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
-// above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
+// above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,44 on iOS so critical <=44 threads like Sound/Presentation/main stay on P-cores while >=45 workers run on E-cores; 44,59 on macOS).
+// Read once in svc_thread_main_init, before any other guest thread exists
+#if TARGET_OS_IPHONE
+static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 44;
+#else
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
+#endif
 static void qos_map_init(void) {
     const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
     if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);

@@ -53,15 +53,17 @@ class LauncherSettingsTests(unittest.TestCase):
                 self.assertEqual('DM_PRESENT_SNAP' in rows, api == 'nvn')
                 if api == 'nvn':
                     s = rows['DM_PRESENT_SNAP']
-                    self.assertEqual((s['kind'], s['section'], s['default']), ('toggle', 'Performance', '1'))   # Breath of the Wild's profile: present_snap on
+                    self.assertEqual((s['kind'], s['section'], s['default']), ('toggle', 'Performance', '0'))   # iOS default off (inline encoding)
                     self.assertIn('latency', s['note'])
+                    mac_s = build(gid, api, 'mac')['DM_PRESENT_SNAP']
+                    self.assertEqual((mac_s['kind'], mac_s['section'], mac_s['default']), ('toggle', 'Performance', '1'))   # Breath of the Wild's macOS profile: present_snap on
 
     def test_sections_keep_the_profile_defaults(self):
         botw, wonder = build(BOTW, 'nvn'), build(WONDER, 'nvn')
         self.assertEqual([e for e, s in botw.items() if s['section'] == 'Performance'], PERFORMANCE_NVN)
         self.assertEqual(botw['DM_PSO_MTL4']['default'], '1')   # pso_mtl4 on
         self.assertEqual((wonder['DM_PRESENT_SNAP']['default'], wonder['DM_PSO_MTL4']['default']), ('0', '0'))
-        self.assertEqual((botw['DM_PSO_PREBUILD']['default'], botw['DM_NVN_ENC_THREAD']['default'], botw['DM_METAL_HUD']['default']), ('1', '1', '0'))   # the host's iOS defaults
+        self.assertEqual((botw['DM_PSO_PREBUILD']['default'], botw['DM_NVN_ENC_THREAD']['default'], botw['DM_METAL_HUD']['default']), ('1', '0', '0'))   # the host's iOS defaults
         self.assertEqual(list(dict.fromkeys(s['section'] for s in botw.values())), ['Game', 'Controls', 'Performance'])
         self.assertNotIn('DM_FPS_HOLD', wonder)   # no frame step, as the Frame rate row
         self.assertIn('first start', botw['DM_PSO_PREBUILD']['note'])   # it runs once in the prepare step, before the first frame
@@ -84,11 +86,11 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
 
     def test_defaults_follow_each_platform_host(self):
-        # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: iOS on, Mac off.
+        # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: iOS off, Mac follows the profile.
         for gid, ios_pso in ((BOTW, '1'), (WONDER, '0')):
             with self.subTest(game=gid):
                 ios, mac = build(gid, 'nvn', 'ios'), build(gid, 'nvn', 'mac')
-                self.assertEqual((ios['DM_PSO_MTL4']['default'], ios['DM_NVN_ENC_THREAD']['default']), (ios_pso, '1'))
+                self.assertEqual((ios['DM_PSO_MTL4']['default'], ios['DM_NVN_ENC_THREAD']['default']), (ios_pso, '0'))
                 self.assertEqual((mac['DM_PSO_MTL4']['default'], mac['DM_NVN_ENC_THREAD']['default']), ('1', '0'))
 
     def test_unknown_platform_is_rejected(self):

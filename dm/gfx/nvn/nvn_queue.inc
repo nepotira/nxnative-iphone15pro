@@ -253,17 +253,45 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
         if(tk) { n->receipt=(nq_receipt *)(uintptr_t)tk; n->receipt->refs++; n->wait_present=1; }
     }
 }
-typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
-static nq_cost nq_cost_begin(void) {
-    nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),.sys=thr_sys_ns()};
-    thr_counts(&c.instr,&c.cycles); return c;
+typedef struct { uint64_t wall, cpu, instr, cycles, sys; int detailed; } nq_cost;
+static int nq_xlate_stats_on(void) {
+    static _Atomic int v = -1;
+    int cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (cur < 0) {
+        const char *e = getenv("DM_NVN_XLATE_STATS");
+        cur = e && atoi(e) != 0;
+        atomic_store_explicit(&v, cur, memory_order_relaxed);
+    }
+    return cur;
 }
-static void nq_cost_end(nq_cost c) {
-    uint64_t dw=now_ns()-c.wall, dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu, ins, cyc; thr_counts(&ins,&cyc);
+static nq_cost nq_cost_begin(void) {
+    nq_cost c={.wall=now_ns(),.detailed=nq_xlate_stats_on()};
+    if(c.detailed) { c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=thr_sys_ns(); thr_counts(&c.instr,&c.cycles); }
+    return c;
+}
+static void nq_cost_end(nq_cost c, int frame_changed) {
+    uint64_t dw=now_ns()-c.wall;
     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
-    atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
-    atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
-    atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
+    if(c.detailed) {
+        uint64_t dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu, ins=0, cyc=0; thr_counts(&ins,&cyc);
+        atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
+        atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
+        atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
+    } else if(frame_changed) {
+        // Sample thread CPU, kernel time, instructions, and cycles once per frame boundary instead of 6 Mach traps per NVN job.
+        static uint64_t prev_cpu, prev_ins, prev_cyc, prev_sys;
+        uint64_t cur_cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), cur_sys=thr_sys_ns(), cur_ins=0, cur_cyc=0; thr_counts(&cur_ins,&cur_cyc);
+        if(prev_cpu) {
+            uint64_t dc=cur_cpu>=prev_cpu?cur_cpu-prev_cpu:0;
+            uint64_t di=cur_ins>=prev_ins?cur_ins-prev_ins:0;
+            uint64_t dy=cur_cyc>=prev_cyc?cur_cyc-prev_cyc:0;
+            uint64_t ds=cur_sys>=prev_sys?cur_sys-prev_sys:0;
+            atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
+            atomic_fetch_add(&g_sub_instr,di); atomic_fetch_add(&g_cum_sub_instr,di);
+            atomic_fetch_add(&g_cum_sub_cyc,dy); atomic_fetch_add(&g_cum_sub_sys_ns,ds);
+        }
+        prev_cpu=cur_cpu; prev_ins=cur_ins; prev_cyc=cur_cyc; prev_sys=cur_sys;
+    }
 }
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
@@ -334,7 +362,8 @@ static void *nq_worker(void *unused) {
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
             dm_host_work++; mtl_prepare(); dm_host_work--;
             gfx_enter(); nq_cost cost=nq_cost_begin();
-            if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); }
+            int frame_changed=(frame!=j->frame);
+            if(frame_changed) { frame=j->frame; mtl_set_frame(frame); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if(n->kind==NQ_COMMANDS) {
                 uint64_t handle=(uintptr_t)n->bytes;
@@ -345,7 +374,7 @@ static void *nq_worker(void *unused) {
                 nvn_cap_present(&n->texture,n->crop);
                 present=mtl_present(&n->texture,n->period,n->crop,&copy); mtl_tex_unpin(n->texture.serial);
             }
-            nq_cost_end(cost); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+            nq_cost_end(cost, frame_changed); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
         }
         pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; q->copy=copy; j->receipt->present=present; j->receipt->copy=copy; } if(fence) { q->physical=fence; for(unsigned i=0;i<n->signal_count;i++) nq_event_issued(n->signals[i].event,fence,n->signals[i].mode,n->signals[i].value); } if(n->receipt) nq_put(n->receipt); uint8_t *old_bytes=n->bytes; size_t old_cap=n->capacity; free(n->signals); free(n); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
         nq_buf_put(old_bytes, old_cap);
@@ -486,7 +515,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
         pthread_mutex_unlock(&g_sub_mu);
     }
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
-    nq_cost_end(cost); objc_autoreleasePoolPop(pool);
+    nq_cost_end(cost, 0); objc_autoreleasePoolPop(pool);
     nvn_cap_queue(q->serial,j->waits);
     pthread_mutex_lock(&nq_mu); nq_publish_staged(j);
     if(stream) { j->open=0; pthread_cond_broadcast(&nq_cv); }

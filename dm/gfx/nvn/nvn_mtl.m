@@ -2100,8 +2100,10 @@ static void mem_governor_tick(void) { @autoreleasepool {
         if (nvn_queue_pool_trim) nvn_queue_pool_trim(tier >= 3);
     }
 } }
+static int g_sub_cut_nofb, g_sub_ts_s0;
+static double g_sub_begin_s;
 void mtl_sub_begin(void) {
-    mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1;   // until its first samples-passed reset or report (vis_need_scan)
+    mtl_init(); g_sub_serial++; g_seg = 0; g_sub_cut_nofb = 0; g_sub_ts_s0 = -1; g_sub_begin_s = (double)commit_now() / 1e9; g_vis_need = 1;   // until its first samples-passed reset or report (vis_need_scan)
     treg_sparse_notes();   // the mappings made before this submission
     { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
     if (g_pkg_kept) { g_pkg_kept = 0; nvn_dirty_touch(); } seg_clk_put(g_sclk); g_sclk = NULL;
@@ -2956,7 +2958,8 @@ static void vis_take(void) {
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { nvn_shadow_arm((uint64_t)(uintptr_t)val, 4); post((post_op){1, val, mode, v, 0, 0, NULL}); }
 static void ts_clk(void);
-void mtl_sub_counter(uint64_t addr, uint32_t type) { nvn_shadow_arm(addr, 16); sbw_note(addr, 16, SBW_REPORT); hw_note(addr); post((post_op){2, NULL, 0, 0, addr, type, NULL, g_seg}); ts_clk(); }
+static int g_any_ts_report;   // set once any submission issues a GPU timestamp report: keeps segment feedback on for dynamic-resolution seg_idle_before
+void mtl_sub_counter(uint64_t addr, uint32_t type) { if (type == 0 || type == 0x10) g_any_ts_report = 1; nvn_shadow_arm(addr, 16); sbw_note(addr, 16, SBW_REPORT); hw_note(addr); post((post_op){2, NULL, 0, 0, addr, type, NULL, g_seg}); ts_clk(); }
 void mtl_counter_stats(uint64_t rep[32], uint64_t rst[32]) { memcpy(rep, g_cnt_report, sizeof g_cnt_report); memcpy(rst, g_cnt_reset, sizeof g_cnt_reset); }
 
 // Counter timestamps (NVN's raw unit: 614.4 MHz, ns on NVN2, nvn_timestamp.h) are taken from the guest clock (hle_os.c guest_ns, the same epoch as svc GetSystemTick / cntpct, whose ticks are 19.2 MHz, 31.25 MHz on the Switch 2: guest_ticks).
@@ -3183,6 +3186,7 @@ static void fb_ds_note_write(uint32_t planes);
 static const char *cctx_snap(void);   // What is in this submission (printed into the failure line on error; defined before mtl_exec)
 typedef struct cbs_list cbs_list;   // The game's shaders one command buffer encoded (defined before encode_args)
 static cbs_list *cbs_take(void);
+static void cbs_feedback_ex(cbs_list *l, NSError *err, const char *where, int keep_victim);
 static void cbs_feedback(cbs_list *l, NSError *err, const char *where);
 static void cbs_fly_report(uint64_t fence); static void cbs_fly_put(uint64_t fence, const cbs_list *l); static void ind_fly_put(const char *key, uint64_t ind, uint64_t off, void *buf);
 static void lc_land(void); static void lc_take_rt(void); static int g_nlc;   // lazy clears (lc_push): land / take the waiting ones, and how many wait
@@ -3324,12 +3328,22 @@ uint64_t mtl_sub_commit(void) {
     pr->n = n; pr->ops = ops; pr->sc = sc; pr->seg_last = seg_last; pr->t_commit = guest_ns(); pr->t_ready = g_sub_ready; g_sub_ready = 0; atomic_store(&pr->claimed, 0); atomic_store(&pr->fence, fence);
     pthread_mutex_unlock(&g_post_mu);
     int lost_test = gpu_lost_test();
+    int cut_nofb = g_sub_cut_nofb, ts_s0 = g_sub_ts_s0;
+    double sub_begin_s = g_sub_begin_s;
+    id ts_heap = g_ts_heap;
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
-        gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
+        double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
+        // When intermediate sub_cut segments skipped per-segment feedback on iOS, span from segment 0's counter stamp (guarded against stale slots) to the final CB end.
+        // Note: this upper-bounds GPU time by including any brief inter-segment idle gap; DM_NVN_SEG_FB=1 restores exact per-segment feedback.
+        if (cut_nofb && ts_heap && ts_s0 >= 0 && g0 > 0 && g1 >= g0) {
+            double s0 = rx_stamp_s(ts_heap, ts_s0);
+            if (s0 > 0 && s0 >= sub_begin_s - 0.0005 && s0 < g0 && g1 - s0 < 1.0) g0 = s0;
+        }
+        gpu_tag_done(gpu_f, g0, g1);
         if (ws_on()) ws_fb(fence, cb.GPUEndTime);
         uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
-        char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback(cbs, cb.error, where);
+        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = !cut_nofb && [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
+        char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback_ex(cbs, cb.error, where, cut_nofb);
         gpu_lost_check(lost_test ? gpu_lost_test_error() : cb.error, "submission");
         post_complete(fence, c0, c1);
         if (atomic_load(&g_gpu_lost)) gpu_lost_release();   // the GPU signals none of these fences
@@ -6735,16 +6749,24 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
                 && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !nvn_sparse_pool(t->pool)
                 && !(t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE));
             int is_lossy = 0;
-            // Optional Apple8+ lossy framebuffer compression (DM_NVN_RT_LOSSY=1/ab): standalone GPU-only 2D color RTs only (never NvImageHeap resolution families or recycled heaps).
-            static int rt_lossy_mode = -1;
-            if (rt_lossy_mode < 0) rt_lossy_mode = sw_mode("DM_NVN_RT_LOSSY", 0);
-            if (rt_lossy_mode && sw_on(rt_lossy_mode) && standalone_rt
+            // Apple8+ lossy framebuffer compression (DM_NVN_RT_LOSSY=1/0/ab; default 1 on iOS, 0 on macOS): standalone GPU-only 2D color RTs only (never NvImageHeap resolution families or recycled heaps).
+            static _Atomic int rt_lossy_mode = -1;
+            int rlm = atomic_load_explicit(&rt_lossy_mode, memory_order_relaxed);
+            if (rlm < 0) {
+#if TARGET_OS_IPHONE
+                rlm = sw_mode("DM_NVN_RT_LOSSY", 1);
+#else
+                rlm = sw_mode("DM_NVN_RT_LOSSY", 0);
+#endif
+                atomic_store_explicit(&rt_lossy_mode, rlm, memory_order_relaxed);
+            }
+            if (rlm && sw_on(rlm) && standalone_rt
                 && d.textureType == MTLTextureType2D && d.sampleCount == 1
                 && [g_dev supportsFamily:MTLGPUFamilyApple8]) {
                 MTLPixelFormat lpf = d.pixelFormat;
                 if (lpf == MTLPixelFormatRGBA8Unorm || lpf == MTLPixelFormatRGBA8Unorm_sRGB
                     || lpf == MTLPixelFormatBGRA8Unorm || lpf == MTLPixelFormatBGRA8Unorm_sRGB
-                    || lpf == MTLPixelFormatRGB10A2Unorm || lpf == MTLPixelFormatRG11B10Float
+                    || lpf == MTLPixelFormatRGB10A2Unorm
                     || lpf == MTLPixelFormatRGBA16Float) {
                     d.compressionType = MTLTextureCompressionTypeLossy;
                     is_lossy = 1;
@@ -6775,6 +6797,9 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
 // All integers (the frame hook runs on the guest thread's small stack, so no floating-point formatting).
 static _Atomic uint64_t g_gptr_bindings, g_gptr_reads, g_gptr_added, g_gptr_bytes;   // gmem_discover: bindings with sources, readable words, newly addressed logical pool/run ranges and bytes
 static _Atomic uint64_t g_lib_data_n, g_lib_data_bytes, g_lib_data_fails, g_lib_data_fail_bytes;
+static _Atomic(void *) g_msl_pack_base;
+static size_t g_msl_pack_size;
+static int g_msl_pack_tried;
 static int lib_borrow(void);
 void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     static unsigned long long last_rss, last_gpu, last_frame, last_wired; static int lines; unsigned long long gpu = (unsigned long long)(g_dev.currentAllocatedSize >> 20);
@@ -6804,7 +6829,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     MLOG("memory up to frame %llu: resident %llu MB, GPU allocated %llu MB, deferred-release queue %lu, residency set %lu, serial objects %u, memory pools %d (resident %d; peak %d / tracking table capacity %d; freed but alive %lu, %llu MB), shared textures %u (%u kept by the sharing table alone, %llu MB, %llu MB of it drawn into or shader-written, the oldest idle %llu submissions; evicted with pools %llu (serial entries that went with them %llu), on storage takeover %llu in total), texture re-uploads %llu in total, per-frame arena blocks created %llu in total (alive %llu, %llu MB; released when idle %llu, %llu MB in total), finalized textures still referenced %u (small table, %llu put in total), retired but held by a serial %u, recycled texture heaps made %llu, reused %llu, freed %llu, waiting %u (%llu MB), shader library data %llu (%llu MB %s; failed %llu / %llu KB); headroom to the system memory limit %s", frame, rss_mb, gpu, nd, nr, ns, live, pres, peak, cap, dead_n, dead_mb, ashared, au.entries, (unsigned long long)(au.bytes >> 20), (unsigned long long)(au.writable_bytes >> 20), (unsigned long long)au.oldest_idle, (unsigned long long)as.evicted, (unsigned long long)as.pool_entries, (unsigned long long)as.taken, (unsigned long long)g_pkg_reuploads, (unsigned long long)g_arena_made, (unsigned long long)g_arena_live, (unsigned long long)(g_arena_live_bytes >> 20), (unsigned long long)g_arena_freed, (unsigned long long)(g_arena_freed_bytes >> 20), nghost, (unsigned long long)ghost_puts, nwait,
          (unsigned long long)g_rh_made, (unsigned long long)g_rh_reused, (unsigned long long)g_rh_trimmed, rh_n, (unsigned long long)(rh_bytes >> 20),
          (unsigned long long)atomic_load_explicit(&g_lib_data_n, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_bytes, memory_order_relaxed) >> 20),
-         lib_borrow() ? "borrowed" : "copied",
+         atomic_load_explicit(&g_msl_pack_base, memory_order_acquire) ? "pack-mapped" : lib_borrow() ? "borrowed" : "copied",
          (unsigned long long)atomic_load_explicit(&g_lib_data_fails, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_fail_bytes, memory_order_relaxed) >> 10), avail);
     if (sm.ok) { char pl[220]; mem_pressure_said(pl, sizeof pl);
         MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB; %s", frame,
@@ -6904,7 +6929,7 @@ static int ts_stamp(void) {   // no render encoder open. Written at the start of
     return slot;
 }
 static uint64_t g_ts_begin;   // guest ns when this submission began encoding: no GPU timestamp of it is earlier (rep_ticks)
-static void ts_sub_begin(void) { if (ts_on()) { g_ts_s0 = ts_stamp(); g_ts_begin = guest_ns(); } }
+static void ts_sub_begin(void) { if (ts_on()) { g_ts_s0 = ts_stamp(); g_sub_ts_s0 = g_ts_s0; g_ts_begin = guest_ns(); } }
 static void ts_clk(void) {   // the submission's first report or boundary
     if (!ts_on() || g_sclk) return;
     g_sclk = calloc(1, sizeof *g_sclk); if (!g_sclk) MDIE("segment clock allocation failed"); atomic_store(&g_sclk->refs, 1); g_sclk->b[0] = (uint16_t)g_ts_s0; g_sclk->nb = 1; g_sclk->begin = g_ts_begin;
@@ -7945,6 +7970,18 @@ static NSString *g_shmap_path, *g_msl_dir;
 // opened at the first file the folder lacks, and tried again each time while it is not there. img: the image the entry is in
 static _Atomic(romfs_img *) g_msl_img;
 static pthread_mutex_t g_msl_img_lock = PTHREAD_MUTEX_INITIALIZER;
+static int lib_pack_mmap_on(void) {
+    static int v = -1;
+    if (v < 0) {
+#if TARGET_OS_IPHONE
+        const char *e = getenv("DM_MSL_LIB_COPY");
+        v = !(e && *e && strcmp(e, "0") != 0);
+#else
+        v = 0;   // macOS borrows per-entry mappings via lib_borrow() (tested by t_library_data.m)
+#endif
+    }
+    return v;
+}
 static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
     if (!g_msl_dir || path.length <= g_msl_dir.length || ![path hasPrefix:g_msl_dir]) return NULL;   // a .metallib from elsewhere (the tests' lib_from_file)
     romfs_img *m = atomic_load_explicit(&g_msl_img, memory_order_acquire);
@@ -7952,6 +7989,29 @@ static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
         pthread_mutex_lock(&g_msl_img_lock);
         if (!(m = atomic_load_explicit(&g_msl_img, memory_order_acquire))) {
             m = romfs_image_open([g_msl_dir stringByAppendingString:@".img"].fileSystemRepresentation);
+            if (m && lib_pack_mmap_on() && !g_msl_pack_tried) {
+                g_msl_pack_tried = 1;
+                struct stat pst;
+                if (!fstat(m->fd, &pst) && pst.st_size > 0) {
+                    // MAP_SHARED matches msl_image.h (read-only immutable pack, avoids COW VM object setup).
+                    // Require >= 4 GiB remaining VA headroom after mapping so non-extended-VA iOS builds (~6 GiB VA) cannot starve guest pools or Metal heaps.
+                    void *pm = mmap(NULL, (size_t)pst.st_size, PROT_READ, MAP_SHARED, m->fd, 0);
+                    if (pm != MAP_FAILED) {
+                        void *va_probe = mmap(NULL, 4ull << 30, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                        if (va_probe != MAP_FAILED) {
+                            munmap(va_probe, 4ull << 30);
+                            g_msl_pack_size = (size_t)pst.st_size;
+                            atomic_store_explicit(&g_msl_pack_base, pm, memory_order_release);
+                            MLOG("shader library pack: mapped %.1f MB in 1 shared VM region (zero-copy slices)", (double)g_msl_pack_size / 1048576.0);
+                        } else {
+                            munmap(pm, (size_t)pst.st_size);
+                            MLOG("shader library pack: skipped single mmap (%.1f MB, <4 GiB VA headroom); falling back to per-entry mapping", (double)pst.st_size / 1048576.0);
+                        }
+                    } else {
+                        MLOG("shader library pack: single mmap (%.1f MB) failed (%s); falling back to per-entry mapping", (double)pst.st_size / 1048576.0, strerror(errno));
+                    }
+                }
+            }
             if (m) atomic_store_explicit(&g_msl_img, m, memory_order_release);
         }
         pthread_mutex_unlock(&g_msl_img_lock);
@@ -8249,10 +8309,32 @@ static id<MTLLibrary> lib_from_map(msl_map f, NSError **err) {
     }
     return lib;
 }
+static id<MTLLibrary> lib_from_pack(const void *ptr, size_t sz, NSError **err) {
+    NSString *tag = lib_digest(ptr, sz);
+    // Process-lifetime single mmap: empty block destructor on utility queue borrows without copying or unmapping (1 VM region total, immune to #2965).
+    dispatch_data_t d = dispatch_data_create(ptr, sz, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{});
+    if (!d) {
+        atomic_fetch_add_explicit(&g_lib_data_fails, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_lib_data_fail_bytes, (uint64_t)sz, memory_order_relaxed);
+        if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
+        return nil;
+    }
+    id<MTLLibrary> lib = lib_tag([g_dev newLibraryWithData:d error:err], tag);
+    if (lib) {
+        atomic_fetch_add_explicit(&g_lib_data_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_lib_data_bytes, (uint64_t)sz, memory_order_relaxed);
+    }
+    return lib;
+}
 static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
     int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared, and only this file's pages are mapped
         int open_errno = errno; romfs_img *img; const img_ent *x = msl_image_file(path, &img); msl_map f;
+        void *pack_base = atomic_load_explicit(&g_msl_pack_base, memory_order_acquire);
+        if (x && img == atomic_load_explicit(&g_msl_img, memory_order_acquire) && pack_base
+            && x->b > 0 && x->a <= (uint64_t)g_msl_pack_size && x->b <= (uint64_t)g_msl_pack_size - x->a) {
+            return lib_from_pack((const uint8_t *)pack_base + x->a, (size_t)x->b, err);
+        }
         if (x && msl_image_map(img, x, &f)) return lib_from_map(f, err);
         NSString *live = !x ? live_artifact(path.lastPathComponent) : nil;
         if (live) {
@@ -15810,9 +15892,9 @@ static void cbs_report(const cbs_list *l, const char *where, uint64_t nth) {   /
     MLOG("[RED] zero GPU addresses in failed command buffer #%llu: %u%s%s%s%s%s%s%s%s (%llu in the run)", (unsigned long long)nth, l->nz, l->nz ? ": " : " (none)",
          l->nz > 0 ? l->z[0] : "", l->nz > 1 ? "; " : "", l->nz > 1 ? l->z[1] : "", l->nz > 2 ? "; " : "", l->nz > 2 ? l->z[2] : "", l->nz > 3 ? "; " : "", l->nz > 3 ? l->z[3] : "", (unsigned long long)g_za_total);
 }
-static void cbs_feedback(cbs_list *l, NSError *err, const char *where) {   // from a command buffer's feedback handler; owns l
+static void cbs_feedback_ex(cbs_list *l, NSError *err, const char *where, int keep_victim) {   // from a command buffer's feedback handler; owns l
     if (err && l) { NSString *d = err.description;
-        if (![d containsString:@"InnocentVictim"] && ![d containsString:@"SubmissionsIgnored"]) {
+        if (keep_victim || (![d containsString:@"InnocentVictim"] && ![d containsString:@"SubmissionsIgnored"])) {
             pthread_mutex_lock(&g_cbs_mu);
             uint64_t nth = ++g_cbs_failures;
             cbs_tally_add(l);
@@ -15821,6 +15903,7 @@ static void cbs_feedback(cbs_list *l, NSError *err, const char *where) {   // fr
         } }
     free(l);
 }
+static void cbs_feedback(cbs_list *l, NSError *err, const char *where) { cbs_feedback_ex(l, err, where, 0); }
 // A uniform slot bound shorter than its shader reads it at fixed offsets (nvn_rbind.fixw, the translator's count): Maxwell gives 0 for a read past a constant buffer's size, and games
 // rely on it. Metal has no bounds, so the binding's bytes go into an arena block with zeros up to the end of those reads, and the slot points there. Checked once a binding, where the
 // translator used to compare every read with the size (GitHub issue #2066: a fifth of the GPU's time in Donkey Kong Bananza); a read at a computed offset is still compared in the
@@ -20948,21 +21031,32 @@ static void sub_cut(void) {
     if (g_cut_copy) g_copy_cuts++;
     g_cut_copy = 0;
     cb_seal();   // before the segment's state list is taken
-    uint64_t f = atomic_load(&g_cur_frame); gpu_tag_begin(f);
-    uint32_t k = g_seg++; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
-    if (seg_ts()) { if (!g_sclk) { g_sclk = calloc(1, sizeof *g_sclk); if (!g_sclk) MDIE("segment clock allocation failed"); atomic_store(&g_sclk->refs, 1); } sc = g_sclk; atomic_fetch_add(&sc->refs, 1); if (k < SEG_CLK_N) sc->cm[sc->ncm++] = (uint16_t)k; }   // this command buffer ends with segment k (seg_idle_before, sub_place)
-    cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1; cbs_fly_put(cbs_fence, cbs);
-    DmCommitFB *o = [DmCommitFB new];
-    atomic_fetch_add(&g_seg_inflight, 1);
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
-        atomic_fetch_sub(&g_seg_inflight, 1);
-        gpu_tag_done(f, cb.GPUStartTime, cb.GPUEndTime);
-        if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(cb.GPUStartTime)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(cb.GPUEndTime)); } seg_clk_put(sc); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); static int k; if (k++ < 8) MLOG("[RED] segment command buffer execution error: %s", cb.error.description.UTF8String); res_top_once(cb.error); }
-        char where[64]; snprintf(where, sizeof where, "fence %llu, segment %u", (unsigned long long)cbs_fence, k); cbs_feedback(cbs, cb.error, where);
-        gpu_lost_check(cb.error, "segment");
-    }];
-    cb_commit(o, REC_CMT_NOW);
+    uint64_t f = atomic_load(&g_cur_frame);
+    static int seg_fb_mode = -1;
+    if (seg_fb_mode < 0) { const char *e = getenv("DM_NVN_SEG_FB"); seg_fb_mode = e ? atoi(e) != 0 : !TARGET_OS_IPHONE; }
+    int need_fb = seg_fb_mode || g_npost > 0 || g_any_ts_report || rec_on() || rx_idle_fb_on() || !ts_on();
+    if (!need_fb) {
+        g_seg++;
+        g_sub_cut_nofb = 1;
+        cb_commit(nil, REC_CMT_NOW);
+    } else {
+        int tag_gpu = !g_sub_cut_nofb;   // if an earlier cut skipped feedback, mtl_sub_commit spans [seg0_start .. final_end] once (no double-count)
+        if (tag_gpu) gpu_tag_begin(f);
+        uint32_t k = g_seg++; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
+        if (seg_ts()) { if (!g_sclk) { g_sclk = calloc(1, sizeof *g_sclk); if (!g_sclk) MDIE("segment clock allocation failed"); atomic_store(&g_sclk->refs, 1); } sc = g_sclk; atomic_fetch_add(&sc->refs, 1); if (k < SEG_CLK_N) sc->cm[sc->ncm++] = (uint16_t)k; }   // this command buffer ends with segment k (seg_idle_before, sub_place)
+        cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1; cbs_fly_put(cbs_fence, cbs);
+        DmCommitFB *o = [DmCommitFB new];
+        atomic_fetch_add(&g_seg_inflight, 1);
+        [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
+            atomic_fetch_sub(&g_seg_inflight, 1);
+            if (tag_gpu) gpu_tag_done(f, cb.GPUStartTime, cb.GPUEndTime);
+            if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(cb.GPUStartTime)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(cb.GPUEndTime)); } seg_clk_put(sc); }
+            if (cb.error) { atomic_store(&g_last_commit_error, 1); static int k; if (k++ < 8) MLOG("[RED] segment command buffer execution error: %s", cb.error.description.UTF8String); res_top_once(cb.error); }
+            char where[64]; snprintf(where, sizeof where, "fence %llu, segment %u", (unsigned long long)cbs_fence, k); cbs_feedback(cbs, cb.error, where);
+            gpu_lost_check(cb.error, "segment");
+        }];
+        cb_commit(o, REC_CMT_NOW);
+    }
     if (rec_on()) rec_publish();   // the segment reaches the encode thread now, not when its block of records fills
     g_cb = rec_cb_new();
     [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
@@ -20970,13 +21064,13 @@ static void sub_cut(void) {
     if (!g_cuts++) MLOG("segmented submission: first segment submitted at frame %llu pass %llu", (unsigned long long)f, (unsigned long long)g_stat_pass);
 }
 // A long render pass is one segment: Breath of the Wild draws 2,700 of its 4,100 draws a frame into the G-buffer, and the GPU, done with the shadow passes before it,
-// waited for the whole pass to be translated (about 2.5 ms of the 9 ms frame at 120 fps on the Mac). With no segment left on the GPU and DM_NVN_PASS_SPLIT draws (default 256,
-// 0 = off) encoded since the last cut, the pass is ended (its attachments stored), the segment committed, and the next draw opens the pass again, loading them. Each split
+// waited for the whole pass to be translated (about 2.5 ms of the 9 ms frame at 120 fps on the Mac). With no segment left on the GPU and DM_NVN_PASS_SPLIT draws (default 512 on iOS,
+// 256 on macOS; 0 = off) encoded since the last cut, the pass is ended (its attachments stored), the segment committed, and the next draw opens the pass again, loading them. Each split
 // costs a store and a load of the attachments, so it is taken only while the GPU would otherwise wait
 // A split is taken only when sub_cut will commit after it (sub_cut_ready): otherwise the pass would be
 // stored and loaded for nothing (DM_NVN_CUT=0, or above DM_NVN_PASS_SPLIT)
 static uint64_t g_pass_splits, g_split_pass; static int g_split_n;   // g_split_n: splits of the pass g_split_pass so far
-static int pass_split_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT"); v = e ? atoi(e) : 256; } return v; }
+static int pass_split_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT"); v = e ? atoi(e) : (TARGET_OS_IPHONE ? 512 : 256); } return v; }
 static int pass_split_max(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT_MAX"); v = e ? atoi(e) : 2; } return v; }   // per NVN pass: each split stores and loads its attachments
 static void pass_split_try(void) {
     int n = pass_split_draws();
@@ -22931,7 +23025,12 @@ static int g_snap_n = 2;
 int mtl_snap_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_PRESENT_SNAP");
-    int n = e ? atoi(e) : DM_GAME_PRESENT_SNAP ? 2 : 0;   // the profile's present_snap (a ring of 2)
+    // On iOS with inline encoding (rec_on() == 0), nvnWindowAcquireTexture already waits on each swapchain slot's previous present ticket (g_pq_done), so the extra fullscreen snapshot copy is unnecessary unless explicitly requested. macOS keeps DM_GAME_PRESENT_SNAP unchanged.
+#if TARGET_OS_IPHONE
+    int n = e ? atoi(e) : (DM_GAME_PRESENT_SNAP && rec_on()) ? 2 : 0;
+#else
+    int n = e ? atoi(e) : DM_GAME_PRESENT_SNAP ? 2 : 0;
+#endif
     v = n > 0; g_snap_n = n < 2 ? 2 : n > SNAP_MAX ? SNAP_MAX : n;
     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
     return v;

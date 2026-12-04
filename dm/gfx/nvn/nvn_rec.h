@@ -99,18 +99,23 @@ typedef struct { uint32_t op, nobj; uint64_t a[15]; } rec_t;   // the first nobj
 enum { REC_BLK = 256 };
 typedef struct rec_blk { struct rec_blk *next; int n; rec_t r[REC_BLK]; } rec_blk;
 
-// On by default on iOS: Breath of the Wild on an iPhone 17 Pro Max (handheld, the Great Plateau) took about 8 ms of submit thread per frame without it and 3.3–4.5 ms with it
-static int g_rec = -1;
+// Off by default on iOS (Run 5B A/B on A17 Pro: inline encoding cut wakeups -54%, cswitches -39%, dropped frames -47%, and GPU p95 -1.7 ms; DM_NVN_ENC_THREAD=1 re-enables)
+static _Atomic int g_rec = -1;
 static inline int rec_on(void) {
-    if (__builtin_expect(g_rec >= 0, 1)) return g_rec;
+    int v = atomic_load_explicit(&g_rec, memory_order_relaxed);
+    if (__builtin_expect(v >= 0, 1)) return v;
     const char *e = getenv("DM_NVN_ENC_THREAD");
 #if TARGET_OS_IPHONE
-    g_rec = !e || atoi(e) > 0;
+    int nv = e ? atoi(e) > 0 : 0;
 #else
-    g_rec = e ? atoi(e) > 0 : DM_GAME_ENC_THREAD;   // the profile's enc_thread: Need for Speed: Hot Pursuit Remastered waits on its fence each frame, so encoding on its thread took its 60 fps frame from 18.1 to 16.7 ms
+    int nv = e ? atoi(e) > 0 : DM_GAME_ENC_THREAD;   // the profile's enc_thread: Need for Speed: Hot Pursuit Remastered waits on its fence each frame, so encoding on its thread took its 60 fps frame from 18.1 to 16.7 ms
 #endif
-    if (g_rec) MLOG("Metal encoding runs on its own thread (DM_NVN_ENC_THREAD=0 turns it off)");
-    return g_rec;
+    int expected = -1;
+    if (atomic_compare_exchange_strong_explicit(&g_rec, &expected, nv, memory_order_relaxed, memory_order_relaxed)) {
+        if (nv) MLOG("Metal encoding runs on its own thread (DM_NVN_ENC_THREAD=0 turns it off)");
+        return nv;
+    }
+    return expected;
 }
 static pthread_mutex_t g_rb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rb_work = PTHREAD_COND_INITIALIZER, g_rb_idle = PTHREAD_COND_INITIALIZER;
@@ -180,10 +185,15 @@ static void rx_mark(void) {
     rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
 }
+static int rx_idle_fb_on(void) {
+    static _Atomic int fbm = -1;
+    int v = atomic_load_explicit(&fbm, memory_order_relaxed);
+    if (v < 0) { v = sw_mode("DM_NVN_SUB_IDLE_FB", 0); atomic_store_explicit(&fbm, v, memory_order_relaxed); }
+    return v && sw_on(v);
+}
 static uint64_t rx_inflight(void) {   // commits on g_q4 not yet completed by the GPU (plus any test hold)
-    static int fbm = -1; if (fbm < 0) fbm = sw_mode("DM_NVN_SUB_IDLE_FB", 0);
     uint64_t hold = (uint64_t)atomic_load_explicit(&g_rx_busy_hold, memory_order_relaxed);
-    if (fbm && sw_on(fbm)) {
+    if (rx_idle_fb_on()) {
         int fly = rec_on() ? atomic_load_explicit(&g_rx_fly, memory_order_relaxed) : atomic_load_explicit(&g_seg_inflight, memory_order_relaxed);
         return hold + (fly > 0 ? (uint64_t)fly : 0);
     }
