@@ -72,7 +72,8 @@ typedef struct thr {
     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
     uint64_t wseq;             // Sequence number of wait registration: at equal priority first come, first woken (same order as the Horizon kernel's KThread wait tree)
-    struct thr *next;          // Wait chain
+    struct thr *next;          // Wait chain (all waiters, kept intact for sync waits & tests)
+    struct thr *wb_next;       // Per-(kind, key/addr) hash bucket chain for O(1) lock/cond/addr lookup
     struct thr *all;           // All-threads chain (for the state dump)
     int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
@@ -141,6 +142,22 @@ static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
+enum { WAIT_BUCKETS = 64 };
+static thr_t *g_wait_ht[WAIT_BUCKETS];
+static inline unsigned wait_bkt(int kind, uint64_t a) {
+    uint64_t h = (a >> 2) ^ (a >> 14) ^ ((uint64_t)(unsigned)kind * 0x9e3779b97f4a7c15ull);
+    return (unsigned)(h & (WAIT_BUCKETS - 1));
+}
+static inline void wait_ht_link(thr_t *t, int kind, uint64_t a) {
+    unsigned b = wait_bkt(kind, a);
+    t->wb_next = g_wait_ht[b];
+    g_wait_ht[b] = t;
+}
+static inline void wait_ht_unlink(thr_t *t, int kind, uint64_t a) {
+    unsigned b = wait_bkt(kind, a);
+    for (thr_t **p = &g_wait_ht[b]; *p; p = &(*p)->wb_next) if (*p == t) { *p = t->wb_next; break; }
+    t->wb_next = NULL;
+}
 
 static uint32_t h_try_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
@@ -314,6 +331,7 @@ void dm_host_lock(pthread_mutex_t *m) {
 
 // ---------- Wait primitives (called holding G) ----------
 static void wait_unlink(thr_t *t) {
+    if (t->wkind >= 1 && t->wkind <= 3) wait_ht_unlink(t, t->wkind, t->wkind == 2 ? t->wkey : t->waddr);
     for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
     t->next = NULL;
 }
@@ -321,7 +339,7 @@ static void wait_unlink(thr_t *t) {
 static uint64_t g_wseq;
 static thr_t *pick(int kind, uint64_t a) {
     thr_t *b = NULL;
-    for (thr_t *t = g_wait; t; t = t->next) {
+    for (thr_t *t = g_wait_ht[wait_bkt(kind, a)]; t; t = t->wb_next) {
         if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
         if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
     }
@@ -353,6 +371,7 @@ static void wake(thr_t *t, int64_t res) {
 // Relative timeouts use host time even in replay: this wait may hold up the next present that advances the guest clock.
 static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    if (kind >= 1 && kind <= 3) wait_ht_link(t, kind, kind == 2 ? t->wkey : t->waddr);
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
     struct timespec dl;
@@ -375,7 +394,7 @@ static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic
 static void lock_handoff(uint64_t addr) {
     thr_t *w = pick(1, addr); int more = 0;
     if (!w) { st32(addr, 0); return; }
-    for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
+    for (thr_t *t = g_wait_ht[wait_bkt(1, addr)]; t; t = t->wb_next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
     st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
     wake(w, 0);
 }
@@ -386,7 +405,9 @@ static void lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
         if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return; } continue; }
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
+    if (t->wkind >= 1 && t->wkind <= 3) wait_ht_unlink(t, t->wkind, t->wkind == 2 ? t->wkey : t->waddr);
     t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
+    wait_ht_link(t, 1, addr);
     t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
 }
 
@@ -1290,10 +1311,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x25: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD); regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? t->id : 0; g_unlock(); return 1; }   // under G: see 0x0E
 
     case 0x1A: {  // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag)
-        thr_t *t = cur(); uint64_t addr = regs[1];
+        thr_t *t = cur(); uint64_t addr = regs[1]; uint32_t want = (uint32_t)regs[0] | WAITERS_BIT;
+        if (ld32(addr) != want) { regs[0] = 0; return 1; }   // lock already released/handed off before trapping: avoid global G contention
         g_lock();
         int64_t r = 0;
-        if (ld32(addr) == ((uint32_t)regs[0] | WAITERS_BIT)) { t->waddr = addr; t->wtag = (uint32_t)regs[2];
+        if (ld32(addr) == want) { t->waddr = addr; t->wtag = (uint32_t)regs[2];
             // Under DM_QOS_MAP the owner runs at least at this thread's class until the lock is handed over (the Horizon kernel lends the waiter's priority the same way): a user-interactive
             // waiter is never held up by a utility-class owner on a slow core
             thr_t *o = g_qos_map ? h_peek((uint32_t)regs[0], O_THREAD) : NULL;
@@ -1334,7 +1356,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         uint64_t key = regs[0]; int cnt = (int)regs[1], n = 0;
         g_lock();
         for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(2, key)); n++) lock_acquire_for(w, w->waddr, w->wtag);   // In kernel order; once turned into a lock wait or woken it is no longer kind 2
-        int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
+        int left = 0; for (thr_t *w = g_wait_ht[wait_bkt(2, key)]; w; w = w->wb_next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
         if (!left) st32(key, 0);
         g_unlock();
         regs[0] = 0; return 1;
@@ -1343,6 +1365,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x34: {  // WaitForAddress(x0 address, w1 type, x2 value, x3 timeout): 0 wait if less than, 1 decrement if less than then wait, 2 wait if equal, 3 wait if the 64-bit value is equal
         // (Horizon 18; SDK 19's nn::os::WaitForAddress(const long*, long) uses it, which before fell into the 32-bit less-than test)
         thr_t *t = cur(); uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2];
+        if (type != 1) {
+            int fast_ok = type == 3 ? ld64(addr) == regs[2] : type == 2 ? (int32_t)ld32(addr) == val : (int32_t)ld32(addr) < val;
+            if (!fast_ok) { regs[0] = (uint64_t)R_BAD_STATE; return 1; }   // already satisfied: avoid global G lock
+        }
         g_lock();
         int64_t r; uint32_t v = ld32(addr);
         int ok = type == 3 ? ld64(addr) == regs[2] : type == 2 ? (int32_t)v == val : (int32_t)v < val;
@@ -1356,7 +1382,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int cnt = (int)regs[3];
         g_lock();
-        int nw = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+        int nw = 0; for (thr_t *w = g_wait_ht[wait_bkt(3, addr)]; w; w = w->wb_next) if (w->wkind == 3 && w->waddr == addr) nw++;
         int64_t r = 0;
         if (type != 0) {
             int32_t nv = val + 1;
