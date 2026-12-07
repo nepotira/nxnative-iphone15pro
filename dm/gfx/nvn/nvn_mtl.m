@@ -6832,7 +6832,6 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
             if (!mt) mt = [g_dev newTextureWithDescriptor:d];
             if (!mt && is_lossy) {
                 d.compressionType = MTLTextureCompressionTypeLossless;
-                is_lossy = 0;
                 mt = rh_texture(t, d);
                 if (!mt) mt = [g_dev newTextureWithDescriptor:d];
             }
@@ -19396,7 +19395,7 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
     if (S.ms.a2c || S.ds.st || S.dbnd.on || (S.ds.dt && S.ds.df != 8)) return 0;
     if (atest_on() || lop_on()) return 0;
     if (g_fb_tseq == g_draw_seq || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
-    { uint32_t sw; memcpy(&sw, S.vp_sw[0], 4); if (sw && sw != 0x100) return 0; }
+    if (S.vp_sw[0][0] || S.vp_sw[0][1] > 1 || S.vp_sw[0][2] || S.vp_sw[0][3]) return 0;
     // Compute minimum pass dimensions and attachment formats across all attachments (Metal clips the pass to the smallest attachment)
     NSUInteger pw = NSUIntegerMax, ph = NSUIntegerMax;
     uint32_t cfmt[8] = {0}, dfmt = 0, sfmt = 0, samples = 1;

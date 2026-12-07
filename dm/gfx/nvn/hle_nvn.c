@@ -1131,13 +1131,21 @@ uint64_t dm_nvn_frame_count(void);
 typedef struct { uint8_t *mem; size_t n; uint64_t frame; int busy; uintptr_t org_lo, org_hi; uint32_t rec_id; } hostseg_t;   // org: the guest range of the recording it hangs off (0 = unknown, never reclaimed); rec_id: the recording that took it
 static hostseg_t *g_hostseg; static size_t g_nhostseg, g_caphostseg; static uint64_t g_hostseg_bytes;
 static _Atomic int g_hostseg_held;   // busy segments with a guest range: 0 lets hostseg_written return without the lock (no game seen so far lends one from its own pool)
-static int *g_hs_reclaim, g_hs_nreclaim, g_hs_capreclaim;   // indices in g_hostseg with busy && (org_hi > org_lo || rec_id != 0)
-static struct { int *idx; int n, cap; } g_hs_free[3];        // 0: HOSTSEG_SMALL, 1: HOSTSEG_SZ, 2: custom sizes
+static int *g_hs_reclaim; static size_t g_hs_nreclaim, g_hs_capreclaim;   // indices in g_hostseg with busy && (org_hi > org_lo || rec_id != 0)
+static struct { int *idx; size_t n, cap; } g_hs_free[3];                  // 0: HOSTSEG_SMALL, 1: HOSTSEG_SZ, 2: custom sizes
 static _Atomic uint32_t g_rec_serial;   // BeginRecording's serials (cmd_t rec_id; one that wraps around to a recording whose segment is still lent only keeps that segment lent)
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
 static inline int hs_bucket(size_t n) { return n == HOSTSEG_SMALL ? 0 : n == HOSTSEG_SZ ? 1 : 2; }
-static void hs_idx_push(int **arr, int *n, int *cap, int idx) {
-    if (*n == *cap) { int nc = *cap ? *cap * 2 : 64; int *p = realloc(*arr, sizeof **arr * (size_t)nc); if (!p) die("hostseg index table"); *arr = p; *cap = nc; }
+static void hs_idx_push(int **arr, size_t *n, size_t *cap, int idx) {
+    if (*n >= *cap) {
+        if (*n == SIZE_MAX) die("hostseg index table capacity overflow");
+        size_t nc = *cap && *cap <= SIZE_MAX / 2 ? *cap * 2 : 64;
+        if (nc <= *n) nc = *n + 1;
+        if (nc > SIZE_MAX / sizeof **arr) die("hostseg index table capacity overflow");
+        int *p = realloc(*arr, nc * sizeof **arr);
+        if (!p) die("hostseg index table");
+        *arr = p; *cap = nc;
+    }
     (*arr)[(*n)++] = idx;
 }
 static int hs_free_pop(size_t n) {
@@ -1148,7 +1156,7 @@ static int hs_free_pop(size_t n) {
             if (!g_hostseg[i].busy && g_hostseg[i].n == n) return i;
             continue;
         }
-        for (int k = g_hs_free[b].n - 1; k >= 0; k--) {
+        for (size_t k = g_hs_free[b].n; k-- > 0; ) {
             int j = g_hs_free[b].idx[k];
             if (g_hostseg[j].busy) { g_hs_free[b].idx[k] = g_hs_free[b].idx[--g_hs_free[b].n]; continue; }
             if (g_hostseg[j].n == n) { g_hs_free[b].idx[k] = g_hs_free[b].idx[--g_hs_free[b].n]; return j; }
@@ -1174,7 +1182,7 @@ static uint8_t *hostseg_take(cmd_t *o, size_t n, const uint8_t *anchor, size_t a
     uint32_t rec_id = o ? o->rec_id : 0;
     pthread_mutex_lock(&g_hostseg_mu);
     int in_seg = 0;   // by the segment's end too: a small segment can end where another one starts
-    for (int r = 0; r < g_hs_nreclaim && cur; r++) {
+    for (size_t r = 0; r < g_hs_nreclaim && cur; r++) {
         int i = g_hs_reclaim[r];
         if (g_hostseg[i].busy && cur >= (uintptr_t)g_hostseg[i].mem && o->end == g_hostseg[i].mem + g_hostseg[i].n) {
             lo = g_hostseg[i].org_lo; hi = g_hostseg[i].org_hi; in_seg = 1; break;
@@ -1208,7 +1216,7 @@ static void hostseg_written(const cmd_t *o, const uint8_t *p, uint64_t n) {
     if (!n || !atomic_load_explicit(&g_hostseg_held, memory_order_relaxed)) return;
     uintptr_t lo = (uintptr_t)p, hi = lo + n;
     pthread_mutex_lock(&g_hostseg_mu);
-    for (int r = 0; r < g_hs_nreclaim; ) {
+    for (size_t r = 0; r < g_hs_nreclaim; ) {
         int i = g_hs_reclaim[r];
         hostseg_t *s = &g_hostseg[i];
         if (!s->busy) { g_hs_reclaim[r] = g_hs_reclaim[--g_hs_nreclaim]; continue; }
