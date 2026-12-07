@@ -82,7 +82,52 @@ static void check_timeline(void) {
     CHECK("with its first command buffer's feedback missing nothing is moved", off == 0 && rep_ticks(&end2, &miss, 2, 10000, 11000, off) == nvn_timestamp_from_ns(11000));
     off = off_of(4, 7500, 11500, 12500);
     CHECK("the timeline goes on from the end of a submission it did not move", off == 500 && rep_ticks(&top, NULL, 0, 11500, 12500, off) == nvn_timestamp_from_ns(11000));
+    // DM_NVN_SEG_FB=0 multi-CB cut: intermediate feedback is skipped (t[1][0] == 0), so sub_place_ex falls back to segment-0's g_ts_heap timestamp s0 while preserving c0 as the last CB's start.
     g_line_fence = 0; g_line_end = 0;
+    CHECK("cut_nofb baseline submission keeps its times", off_of(1, 1000, 1000, 2000) == 0);
+    static seg_clk nofb; memset(&nofb, 0, sizeof nofb); nofb.ncm = 1; nofb.cm[0] = 1;
+    static post_rec r_nofb; memset(&r_nofb, 0, sizeof r_nofb); atomic_store(&r_nofb.fence, 2); r_nofb.t_ready = 1500; r_nofb.sc = &nofb; r_nofb.seg_last = 2;
+    off = sub_place_ex(&r_nofb, 6000, 7000, 4000);
+    post_op top2 = {.type = 0x10, .seg = 2};
+    CHECK("cut_nofb places from s0 when intermediate feedback is absent", off == 2000 && g_line_end == 5000);
+    CHECK("cut_nofb preserves c0 as last-CB start for rep_ticks fallback", rep_ticks(&top2, &nofb, 2, 6000, 7000, off) == nvn_timestamp_from_ns(4000));
+    CHECK("cut_nofb end report keeps its shifted end time", rep_ticks(&end2, &nofb, 2, 6000, 7000, off) == nvn_timestamp_from_ns(5000));
+    static post_rec r_nofb0; memset(&r_nofb0, 0, sizeof r_nofb0); atomic_store(&r_nofb0.fence, 3); r_nofb0.t_ready = 4500; r_nofb0.sc = &nofb; r_nofb0.seg_last = 2;
+    off = sub_place_ex(&r_nofb0, 8000, 9000, 0);
+    CHECK("cut_nofb with missing s0 does not move and advances timeline end", off == 0 && g_line_end == 9000);
+    g_line_fence = 0; g_line_end = 0;
+}
+static void check_dead_load_winding(void) {
+    poly_st saved_poly = S.poly;
+    // Match t_queue_origin.m's GPU-verified clip-space front-facing matrix across all 128 origin/swizzle/front/cull states.
+    const int front_in_clip[2][2][2] = {{{0, 1}, {1, 0}}, {{1, 0}, {0, 1}}};
+    int all_ok = 1;
+    for (int queue = 0; queue < 2; queue++) for (int current = 0; current < 2; current++)
+    for (int winding = 0; winding < 2; winding++) for (int cull = 0; cull < 4; cull++)
+    for (int ccw = 0; ccw < 2; ccw++) for (int flip = 0; flip < 2; flip++) {
+        S.poly.cull = (uint8_t)cull; S.poly.front = (uint8_t)winding;
+        int q_ll = queue == 0, vp_ll = current == 0;
+        int y_flip = vp_ll ^ flip;
+        int front_is_ccw = (winding == NVN_FRONT_FACE_CCW) != q_ll;
+        int front = ccw == (front_in_clip[queue][current][winding] ^ flip);
+        int expected = cull == NVN_FACE_NONE || (cull == NVN_FACE_FRONT && !front) || (cull == NVN_FACE_BACK && front);
+        if (dl_tri_visible(ccw ? 4.0f : -4.0f, y_flip, front_is_ccw) != expected) all_ok = 0;
+    }
+    CHECK("dl_tri_visible matches GPU winding/culling across all 128 states", all_ok);
+    S.poly.cull = NVN_FACE_NONE;
+    CHECK("dl_tri_visible rejects zero, degenerate, NaN, and Inf areas",
+          !dl_tri_visible(0.0f, 0, 1) && !dl_tri_visible(1e-7f, 0, 1) && !dl_tri_visible(NAN, 0, 1) && !dl_tri_visible(INFINITY, 0, 1));
+    const float sx[6] = {-1.0f, 1.0f, -1.0f, 1.0f, 0.0f, 0.0f}, sy[6] = {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+    const int st0[3] = {0, 1, 2}, st1[3] = {2, 1, 3};
+    float a0 = dl_cross(sx[st0[0]], sy[st0[0]], sx[st0[1]], sy[st0[1]], sx[st0[2]], sy[st0[2]]);
+    float a1 = dl_cross(sx[st1[0]], sy[st1[0]], sx[st1[1]], sy[st1[1]], sx[st1[2]], sy[st1[2]]);
+    S.poly.cull = NVN_FACE_BACK; S.poly.front = NVN_FRONT_FACE_CCW;
+    CHECK("odd strip triangle {2,1,3} preserves winding and covers NDC",
+          a0 > 0.0f && a1 > 0.0f && dl_tri_visible(a0, 0, 1) && dl_tri_visible(a1, 0, 1) && dl_quad_covers_ndc(sx, sy, st0, st1));
+    const float nanx[6] = {-1.0f, 1.0f, -1.0f, NAN, 0.0f, 0.0f}, infy[6] = {-1.0f, -1.0f, 1.0f, INFINITY, 0.0f, 0.0f};
+    CHECK("dl_quad_covers_ndc rejects NaN and Inf vertices",
+          !dl_quad_covers_ndc(nanx, sy, st0, st1) && !dl_quad_covers_ndc(sx, infy, st0, st1));
+    S.poly = saved_poly;
 }
 // A submission of three command buffers, its GPU idle between them while the host translated (sub_cut commits only once the GPU has run out of work):
 //   command buffer 0: segments 0 and 1, GPU 0 to 3,000 ns, committed at the boundary after segment 1; the boundary's stamp lands at the start of command buffer 1 (4,010)
@@ -138,6 +183,7 @@ int main(void) {
         device.cpu = now_ns() - delay; device.gpu = device.cpu + offset;
         check_idle_gaps(device, heap);
         check_timeline();
+        check_dead_load_winding();
 
         guest_clock_freeze(1);
         uint64_t frozen = guest_ns();

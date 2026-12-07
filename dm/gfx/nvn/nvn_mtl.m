@@ -391,9 +391,10 @@ static int cut_busy_limit(void);     // maximum in-flight commits for sub_cut (0
 - (NSError *)error { return err; }
 @end
 static MTL4CommitOptions *commit_opts(DmCommitFB *fb) {
-    if (!fb) return nil;
+    if (!fb || !fb->blocks.count) return nil;
     MTL4CommitOptions *o = [MTL4CommitOptions new]; NSArray *bl = fb->blocks;
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { for (void (^b)(id<MTL4CommitFeedback>) in bl) b(f); }];
+    if (bl.count == 1) [o addFeedbackHandler:bl[0]];
+    else [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { for (void (^b)(id<MTL4CommitFeedback>) in bl) b(f); }];
     return o;
 }
 static id<MTL4CounterHeap> g_ts_heap;   // tentative: defined with the segment timestamps below
@@ -1007,13 +1008,36 @@ static int defer_drain(void) { int back = 0; @autoreleasepool {
 // oe::PopNotificationMessage and submits nothing, while its streaming threads remade a run of about 10 MB of a virtual pool 70 times a second (vrun_set). Each old buffer waited for
 // the next submission's fence, and GPU allocated went from 11 to 20 GB in 12 s, with 6.7 GB of swap in 20 s (PR #1392). Entries handed back while g_smu was busy are tried again 10 ms later
 static void defer_kick(void) {
-    static _Atomic int queued;
-    if (atomic_exchange(&queued, 1)) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
-        atomic_store(&queued, 0);   // before the drain: an entry queued during it kicks again
-        int back = defer_drain(); res_commit();
-        if (back) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ defer_kick(); });
-    } });
+    static _Atomic int state;   // 0 idle, 1 queued/running, 2 rerun requested
+    int cur = atomic_load_explicit(&state, memory_order_acquire);
+    for (;;) {
+        if (cur == 2) return;
+        int want = cur == 0 ? 1 : 2;
+        if (atomic_compare_exchange_weak_explicit(&state, &cur, want, memory_order_acq_rel, memory_order_acquire)) {
+            if (cur != 0) return;
+            break;
+        }
+    }
+    static dispatch_queue_t dq; static dispatch_once_t once;
+    dispatch_once(&once, ^{ dq = dispatch_queue_create("dm.nvn.defer", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    dispatch_async(dq, ^{
+        int back = 0;
+        for (;;) {
+            @autoreleasepool { back = defer_drain(); res_commit(); }
+            int expected = 1;
+            if (atomic_compare_exchange_strong_explicit(&state, &expected, 0, memory_order_acq_rel, memory_order_acquire)) break;
+            atomic_store_explicit(&state, 1, memory_order_release);
+        }
+        if (back) {
+            static _Atomic int retry_armed;
+            if (!atomic_exchange_explicit(&retry_armed, 1, memory_order_acq_rel)) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dq, ^{
+                    atomic_store_explicit(&retry_armed, 0, memory_order_release);
+                    defer_kick();
+                });
+            }
+        }
+    });
 }
 // What a drain takes out of the residency set leaves it, and is released, at the set's next commit, which the next submission makes. With none open none may come: the drain is
 // committed off this thread then (a feedback handler's, or the submit thread closing its submission). Each side writes, then reads the other's state behind a full fence, so one of
@@ -3012,8 +3036,7 @@ static void vis_take(void) {
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { nvn_shadow_arm((uint64_t)(uintptr_t)val, 4); post((post_op){1, val, mode, v, 0, 0, NULL}); }
 static void ts_clk(void);
-static int g_any_ts_report;   // set once any submission issues a GPU timestamp report: keeps segment feedback on for dynamic-resolution seg_idle_before
-void mtl_sub_counter(uint64_t addr, uint32_t type) { if (type == 0 || type == 0x10) g_any_ts_report = 1; nvn_shadow_arm(addr, 16); sbw_note(addr, 16, SBW_REPORT); hw_note(addr); post((post_op){2, NULL, 0, 0, addr, type, NULL, g_seg}); ts_clk(); }
+void mtl_sub_counter(uint64_t addr, uint32_t type) { nvn_shadow_arm(addr, 16); sbw_note(addr, 16, SBW_REPORT); hw_note(addr); post((post_op){2, NULL, 0, 0, addr, type, NULL, g_seg}); ts_clk(); }
 void mtl_counter_stats(uint64_t rep[32], uint64_t rst[32]) { memcpy(rep, g_cnt_report, sizeof g_cnt_report); memcpy(rst, g_cnt_reset, sizeof g_cnt_reset); }
 
 // Counter timestamps (NVN's raw unit: 614.4 MHz, ns on NVN2, nvn_timestamp.h) are taken from the guest clock (hle_os.c guest_ns, the same epoch as svc GetSystemTick / cntpct, whose ticks are 19.2 MHz, 31.25 MHz on the Switch 2: guest_ticks).
@@ -3265,11 +3288,11 @@ static int post_claim(post_rec *r, uint64_t fence) {
 // moved or not, sets the timeline's end to its own end as its reports read it, so no later report reads earlier than one of it. A submission completed by a SyncWait that woke on the
 // GPU's signal before its feedback (post_early) is placed by the times post_complete estimates for it
 static uint64_t g_line_fence, g_line_end;   // the last submission placed, and the timeline's end (guest ns)
-static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) {
+static uint64_t sub_place_ex(const post_rec *r, uint64_t c0, uint64_t c1, uint64_t s0) {
     uint64_t fence = atomic_load(&r->fence);
     if (ts_mode() != 1 || fence <= g_line_fence) return 0;
     uint64_t s = c0, gaps = 0, off = 0;   // its first command buffer's real GPU start, and the gaps between its command buffers
-    if (r->sc && r->sc->ncm) { s = atomic_load(&r->sc->t[r->sc->cm[0]][0]); gaps = seg_idle_before(r->sc, c1, c0); }
+    if (r->sc && r->sc->ncm) { s = atomic_load(&r->sc->t[r->sc->cm[0]][0]); if (!s) s = s0; gaps = seg_idle_before(r->sc, c1, c0); }
     uint64_t end = c1 ? c1 : guest_ns();   // its end as its last report reads it unmoved (rep_ticks: with no GPU end, the time of the write)
     if (gaps < end) end -= gaps;
     if (r->t_ready && s && c1 >= s) { uint64_t at = g_line_end > r->t_ready ? g_line_end : r->t_ready; if (at < s) { off = s - at; end -= off; } }
@@ -3277,12 +3300,13 @@ static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) {
     g_line_fence = fence;
     return off;
 }
-static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
+static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) { return sub_place_ex(r, c0, c1, 0); }
+static void post_run(post_rec *r, uint64_t c0, uint64_t c1, uint64_t s0) {
     // A guest SyncWait may run completion on a thread whose outer pool never drains.
     // MTLBuffer.contents may autorelease its receiver; keep that lifetime inside the completed copy.
     @autoreleasepool {
     size_t n = r->n; post_op *ops = r->ops; seg_clk *sc = r->sc; uint32_t seg_last = r->seg_last;
-    uint64_t off = sub_place(r, c0, c1);
+    uint64_t off = sub_place_ex(r, c0, c1, s0);
     for (size_t i = 0; i < n; i++) {
         if (ops[i].kind == 1) continue;   // A terminal release publishes after every earlier GPU write has landed.
         else if (ops[i].kind == POST_BUFFER_COPY) { nvn_dirty_gpu_written(ops[i].addr, ops[i].copy_end - ops[i].addr); nvn_shadow_writeback(ops[i].addr, ops[i].copy_end - ops[i].addr); }
@@ -3309,7 +3333,7 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
 }
 // Both GPU feedback and an early waiter complete records in submission order.
 // Delayed callbacks carry their fence, never the identity of a recyclable slot.
-static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
+static void post_complete_ex(uint64_t fence, uint64_t c0, uint64_t c1, uint64_t s0) {
     uint64_t now = guest_ns();
     for (uint64_t f = g_done + 1; f <= fence; f++) {
         post_rec *r = &g_postr[f % POST_RING];
@@ -3319,13 +3343,14 @@ static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
             uint64_t pe = atomic_load(&r->sc->t[r->sc->cm[r->sc->ncm - 1]][1]); if (pe > start) start = pe;
         }
         if (start > now) start = now;
-        post_run(r, f == fence && c1 ? c0 : seg_ts() ? start : 0, f == fence && c1 ? c1 : seg_ts() ? now : 0);
+        post_run(r, f == fence && c1 ? c0 : seg_ts() ? start : 0, f == fence && c1 ? c1 : seg_ts() ? now : 0, f == fence && c1 ? s0 : 0);
     }
     pthread_mutex_lock(&g_mu); if (fence > g_done) g_done = fence;
     uint32_t *scr = atomic_load(&g_mesh_scr); if (scr) __atomic_store_n(scr + DMSH_MESH_SCRATCH_DONE, (uint32_t)g_done, __ATOMIC_RELAXED);   // the slices of groups this fence cut off are free again
     pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
     nvn_queue_gpu_progress();
 }
+static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) { post_complete_ex(fence, c0, c1, 0); }
 static uint64_t g_sub_ready;   // mtl_sub_ready, for the submission being encoded
 void mtl_sub_ready(uint64_t t) { g_sub_ready = t; }
 static void rt_preserve_bound(void);
@@ -3369,10 +3394,9 @@ uint64_t mtl_sub_commit(void) {
     size_t n = g_npost; post_op *ops = n ? malloc(n * sizeof *ops) : NULL; post_rec *pr = &g_postr[fence % POST_RING];
     if (ws_on()) for (size_t i = 0; i < n; i++) { if (g_post[i].kind == POST_BUFFER_COPY || g_post[i].kind == POST_SHADOW_WB) continue; int k = g_post[i].kind == 2 ? (g_post[i].type == 0 || g_post[i].type == 0x10 ? 3 : 4) : g_post[i].kind == 3 ? (g_post[i].mode == VIS_REPORT ? 2 : 0) : 1; atomic_fetch_add(&g_ws_post[k], 1); }   // 1 event, 2 samples passed, 3 timestamp, 4 other counter
     if (n) memcpy(ops, g_post, n * sizeof *ops);
-    NSArray<dispatch_block_t> *commit_blocks = [g_commit_blocks copy];
+    NSArray<dispatch_block_t> *commit_blocks = g_commit_blocks.count ? [g_commit_blocks copy] : nil;
     DmCommitFB *o = [DmCommitFB new];
     atomic_fetch_add(&g_seg_inflight, 1);
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; atomic_fetch_sub(&g_seg_inflight, 1); for (dispatch_block_t block in commit_blocks) block(); }];
     uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f);
     NSString *cctx = @(cctx_snap());
     cbs_list *cbs = cbs_take(); cbs_fly_put(fence, cbs);
@@ -3385,27 +3409,33 @@ uint64_t mtl_sub_commit(void) {
     int cut_nofb = g_sub_cut_nofb, ts_s0 = g_sub_ts_s0;
     double sub_begin_s = g_sub_begin_s;
     id ts_heap = g_ts_heap;
+    int do_gp = (g_gp_state == 1 && !gp_active());
+    int gn = 0; gp_lab *gl = NULL; uint64_t gf = 0;
+    if (do_gp) { gn = g_gp_n; gl = malloc(sizeof(gp_lab) * (gn ? gn : 1)); if (!gl) MDIE("gpu profiler label table"); memcpy(gl, g_gp_lab, sizeof(gp_lab) * (size_t)gn); gf = g_gp_frame; g_gp_state = 2; atomic_store(&g_gp_busy, 1); }
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
-        double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
+        atomic_fetch_sub(&g_seg_inflight, 1);
+        if (commit_blocks) for (dispatch_block_t block in commit_blocks) block();
+        double cb_g0 = cb.GPUStartTime, g0 = cb_g0, g1 = cb.GPUEndTime;
+        int has_s0 = 0;
         // When intermediate sub_cut segments skipped per-segment feedback on iOS, span from segment 0's counter stamp (guarded against stale slots) to the final CB end.
         // Note: this upper-bounds GPU time by including any brief inter-segment idle gap; DM_NVN_SEG_FB=1 restores exact per-segment feedback.
         if (cut_nofb && ts_heap && ts_s0 >= 0 && g0 > 0 && g1 >= g0) {
             double s0 = rx_stamp_s(ts_heap, ts_s0);
-            if (s0 > 0 && s0 >= sub_begin_s - 0.0005 && s0 < g0 && g1 - s0 < 1.0) g0 = s0;
+            if (s0 > 0 && s0 >= sub_begin_s - 0.0005 && s0 < g0 && g1 - s0 < 1.0) { g0 = s0; has_s0 = 1; }
         }
         gpu_tag_done(gpu_f, g0, g1);
         if (ws_on()) ws_fb(fence, cb.GPUEndTime);
-        uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
+        uint64_t c0 = 0, c1 = 0, s0_ns = 0;
+        if (seg_ts()) { c0 = gpu_s_guest_ns(cb_g0); c1 = gpu_s_guest_ns(g1); if (has_s0) s0_ns = gpu_s_guest_ns(g0); }
         if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = !cut_nofb && [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
         char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback_ex(cbs, cb.error, where, cut_nofb);
         gpu_lost_check(lost_test ? gpu_lost_test_error() : cb.error, "submission");
-        post_complete(fence, c0, c1);
+        post_complete_ex(fence, c0, c1, s0_ns);
         if (atomic_load(&g_gpu_lost)) gpu_lost_release();   // the GPU signals none of these fences
         defer_drain(); defer_idle_commit();
+        if (do_gp) gp_report(gn, gl, gf);
     }];
     void arena_commit(uint64_t fence); arena_commit(fence);
-    if (g_gp_state == 1 && !gp_active()) { int gn = g_gp_n; gp_lab *gl = malloc(sizeof(gp_lab) * (gn ? gn : 1)); memcpy(gl, g_gp_lab, sizeof(gp_lab) * gn); uint64_t gf = g_gp_frame; g_gp_state = 2; atomic_store(&g_gp_busy, 1);
-        [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; gp_report(gn, gl, gf); }]; }
     cb_commit(o, 1);   // the stores it holds come before any later upload batch (gsb_held)
     if (!lost_test) rec_signal(g_ev, fence);
     // With the encode thread the records go to it and the replay goes on with the next submission: what comes after it on the queue is a record too (the next submission's commits,
@@ -4221,6 +4251,49 @@ static int up_lost_take(id tex) {   // This texture's upload was dropped: take i
     if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk); return hit;
 }
 static void up_diag(void);
+static void up_retire_enqueue(NSMutableArray *staging, unsigned slot) {
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    static NSMutableArray *pending;
+    static _Atomic int state;   // 0 idle, 1 queued/running, 2 rerun requested
+    @autoreleasepool {
+        os_unfair_lock_lock(&lk);
+        if (!pending) pending = [[NSMutableArray alloc] init];
+        [pending addObject:@[staging, @(slot)]];
+        os_unfair_lock_unlock(&lk);
+    }
+    int cur = atomic_load_explicit(&state, memory_order_acquire);
+    for (;;) {
+        if (cur == 2) return;
+        int want = cur == 0 ? 1 : 2;
+        if (atomic_compare_exchange_weak_explicit(&state, &cur, want, memory_order_acq_rel, memory_order_acquire)) {
+            if (cur != 0) return;
+            break;
+        }
+    }
+    dispatch_async(res_commit_q(), ^{
+        for (;;) {
+            @autoreleasepool {
+                NSArray *batch = nil;
+                os_unfair_lock_lock(&lk);
+                if (pending.count) { batch = [pending copy]; [pending removeAllObjects]; }
+                os_unfair_lock_unlock(&lk);
+                if (batch.count) {
+                    NSMutableArray *all = [NSMutableArray array];
+                    for (NSArray *pair in batch) [all addObjectsFromArray:(NSArray *)pair[0]];
+                    res_commit_retiring(all);
+                    [all removeAllObjects];
+                    for (NSArray *pair in batch) {
+                        [(NSMutableArray *)pair[0] removeAllObjects];
+                        up_complete([(NSNumber *)pair[1] unsignedIntValue]);
+                    }
+                }
+            }
+            int expected = 1;
+            if (atomic_compare_exchange_strong_explicit(&state, &expected, 0, memory_order_acq_rel, memory_order_acquire)) break;
+            atomic_store_explicit(&state, 1, memory_order_release);
+        }
+    });
+}
 static void up_flush(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
@@ -4267,14 +4340,8 @@ static void up_flush(void) {
         @autoreleasepool { [views removeAllObjects]; }   // upload-only integer views share their targets' residency
         if (staging.count) {
             // Keep the slot busy through retirement to bound staging memory during a burst.
-            // The feedback queue can run later completions while the worker waits for the commit lock.
-            dispatch_async(res_commit_q(), ^{
-                @autoreleasepool {
-                    res_commit_retiring(staging);
-                    [staging removeAllObjects];
-                }
-                up_complete(slot);
-            });
+            // Coalesce concurrent upload retirements onto res_commit_q() so bursts commit once.
+            up_retire_enqueue(staging, slot);
         } else {
             up_complete(slot);
         }
@@ -7011,7 +7078,7 @@ static int g_rp_layered;   // the pass about to open is for a vertex shader that
 // every tenth frame in 132 one-draw passes, 22 levels of 6 faces, and that frame's GPU time grew by about 5 ms
 static struct { int on, lo, hi; } g_sm_plan;   // set by draw() for the pass rp_begin_ex is about to open
 static uint8_t g_dl_plan;   // bitmask of colour slots proven overwritten by the opening draw (DM_NVN_DEAD_LOAD)
-static uint64_t g_dl_saved_passes;
+static uint64_t g_dl_saved_passes, g_dl_saved_bytes;
 static int g_sm_pass, g_sm_lo, g_sm_hi, g_sm_cur, g_sm_applied;   // the open pass is slice-merged: its attachment holds layers lo..hi; cur: the layer the game's target names now; applied: the offset set on the encoder (-1 none)
 static uint64_t g_sm_npass, g_sm_ncont, g_sm_nwait;   // slice-merged passes, layer switches taken into them, draws that left one because their pipeline was not built yet
 static int g_pso_amp;   // pso_get: the pipeline of a slice-merged pass (sm_amp_get)
@@ -7751,7 +7818,12 @@ static void *rp_begin_ex_(int clear_only) {
             && pd.colorAttachments[i].texture.textureType != MTLTextureType3D
             && fam_is_valid(pd.colorAttachments[i].texture)) {
             pd.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-            if (!g_dl_saved_passes++) MLOG("dead-load elision: first colour attachment load turned into DontCare (frame %llu pass %llu slot %d, DM_NVN_DEAD_LOAD)", (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)(g_stat_pass + 1), i);
+            uint64_t dlb = att_bytes(pd.colorAttachments[i].texture, pd.colorAttachments[i].level);
+            g_dl_saved_passes++; g_dl_saved_bytes += dlb;
+            if (g_dl_saved_passes == 1 || g_dl_saved_passes % 10000 == 0)
+                MLOG("dead-load elision: %llu colour loads turned into DontCare (%.1f MB saved; latest frame %llu pass %llu slot %d, DM_NVN_DEAD_LOAD)",
+                     (unsigned long long)g_dl_saved_passes, (double)g_dl_saved_bytes / 1048576.0,
+                     (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)(g_stat_pass + 1), i);
         }
         pd.colorAttachments[i].clearColor = R.cc[i];
         if (R.clear_c[i]) PD("C %llu c%d cleared to %g,%g,%g,%g", g_stat_pass + 1, i, R.cc[i].red, R.cc[i].green, R.cc[i].blue, R.cc[i].alpha);
@@ -19380,6 +19452,13 @@ static int dl_quad_covers_ndc(const float vx[6], const float vy[6], const int t0
     }
     return 1;
 }
+static int dl_tri_visible(float area_ndc, int y_flip, int front_is_ccw) {
+    if (!isfinite(area_ndc) || !(fabsf(area_ndc) >= 1e-6f)) return 0;
+    if (S.poly.cull == NVN_FACE_NONE) return 1;
+    int is_ccw = (area_ndc > 0.0f) != y_flip;
+    int is_front = (is_ccw == front_is_ccw);
+    return S.poly.cull == NVN_FACE_BACK ? is_front : S.poly.cull == NVN_FACE_FRONT ? !is_front : 0;
+}
 static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     if ((!dw && !di) || !dead_load_on() || g_enc || !R.has_rt || R.rt.n <= 0 || g_geo_program || g_wl.on || g_mtk.on || g_geo_mesh.on || g_fsp_plan.on || g_sm_plan.on || g_rp_layered || g_rc_skip) return 0;
     if ((dw && (dw->ind || dw->mdi_cnt || dw->instances <= 0 || dw->first < 0)) || (di && (di->ind || di->mdi_cnt || di->instances <= 0))) return 0;
@@ -19388,14 +19467,21 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
     uint32_t count = dw ? dw->count : di->count;
     if (!((prim == 4 && (count == 3 || count == 6)) || ((prim == 5 || prim == 7) && count == 4))) return 0;
     if (!pr || !pr->sh[0] || !pr->sh[1] || pr->sh[2] || pr->sh[3] || pr->sh[4]) return 0;
+    static uint64_t g_dl_rej[8];
+    static int g_dl_rej_logged;
+    if (!g_dl_saved_passes && !g_dl_rej_logged && atomic_load(&g_cur_frame) >= 3600) {
+        g_dl_rej_logged = 1;
+        MLOG("dead-load elision: 0 hits by frame 3600 (rej: vs=%llu fs=%llu state=%llu att=%llu pso=%llu vbuf=%llu cull=%llu geom=%llu)",
+             (unsigned long long)g_dl_rej[0], (unsigned long long)g_dl_rej[1], (unsigned long long)g_dl_rej[2], (unsigned long long)g_dl_rej[3],
+             (unsigned long long)g_dl_rej[4], (unsigned long long)g_dl_rej[5], (unsigned long long)g_dl_rej[6], (unsigned long long)g_dl_rej[7]);
+    }
     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-    if (!vs->fn || !fs->fn || vs->viewport_mask || vs->rf.pos_attr < 0 || !fs->rf.color_known || fs->rf.may_discard || fs->rf.writes_smask) return 0;
-    if (g_pso_lmap || g_pso_fsfn || ms_fs_override(fs)) return 0;
-    if (S.rast_discard || S.poly.mode != NVN_POLYGON_MODE_FILL || S.poly.cull != NVN_FACE_NONE) return 0;
-    if (S.ms.a2c || S.ds.st || S.dbnd.on || (S.ds.dt && S.ds.df != 8)) return 0;
-    if (atest_on() || lop_on()) return 0;
-    if (g_fb_tseq == g_draw_seq || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
-    if (S.vp_sw[0][0] || S.vp_sw[0][1] > 1 || S.vp_sw[0][2] || S.vp_sw[0][3]) return 0;
+    if (!vs->fn || !fs->fn || vs->viewport_mask || vs->rf.pos_attr < 0) { g_dl_rej[0]++; return 0; }
+    if (!fs->rf.color_known || fs->rf.may_discard || fs->rf.writes_smask || g_pso_lmap || g_pso_fsfn || ms_fs_override(fs)) { g_dl_rej[1]++; return 0; }
+    if (S.rast_discard || S.poly.mode != NVN_POLYGON_MODE_FILL || S.poly.cull == NVN_FACE_FRONT_AND_BACK
+        || S.ms.a2c || S.ds.st || S.dbnd.on || (S.ds.dt && S.ds.df != 8) || atest_on() || lop_on()
+        || g_fb_tseq == g_draw_seq || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq
+        || S.vp_sw[0][0] || S.vp_sw[0][1] > 1 || S.vp_sw[0][2] || S.vp_sw[0][3]) { g_dl_rej[2]++; return 0; }
     // Compute minimum pass dimensions and attachment formats across all attachments (Metal clips the pass to the smallest attachment)
     NSUInteger pw = NSUIntegerMax, ph = NSUIntegerMax;
     uint32_t cfmt[8] = {0}, dfmt = 0, sfmt = 0, samples = 1;
@@ -19403,12 +19489,20 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
     int any_cand_att = 0;
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         if (!R.rt.color[i] || rt_dup_slot(&R.rt, i)) continue;
-        if (R.rt.has_cview[i] && R.rt.cview[i].set_format) return 0;
         const tex_t *t = R.rt.color[i];
         id<MTLTexture> mt = tex_mtl_replay(t);
-        if (!mt || !(mt.usage & MTLTextureUsageRenderTarget) || mtl_fmt_block(mt.pixelFormat) || mtl_fmt_depth(mt.pixelFormat)) return 0;
+        if (!mt || !(mt.usage & MTLTextureUsageRenderTarget) || mtl_fmt_block(mt.pixelFormat) || mtl_fmt_depth(mt.pixelFormat)) { g_dl_rej[3]++; return 0; }
+        MTLPixelFormat att_pf = mt.pixelFormat;
+        if (R.rt.has_cview[i] && R.rt.cview[i].set_format) {
+            MTLPixelFormat want_u = 0;
+            if (rtv_upgradable(t, mt, &R.rt.cview[i], &want_u)) { g_dl_rej[3]++; return 0; }
+            att_pf = rt_view_fmt(mt, &R.rt.cview[i], 1);
+            if (att_pf != mt.pixelFormat && (mtl_pf_bytes(att_pf) != mtl_pf_bytes(mt.pixelFormat)
+                || mtl_pf_chmask(att_pf) != mtl_pf_chmask(mt.pixelFormat)
+                || tex_need_pfv(mt.pixelFormat, att_pf))) { g_dl_rej[3]++; return 0; }
+        }
         cmt[i] = mt;
-        cfmt[i] = (uint32_t)mt.pixelFormat; samples = (uint32_t)mt.sampleCount;
+        cfmt[i] = (uint32_t)att_pf; samples = (uint32_t)mt.sampleCount;
         unsigned lv = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
         NSUInteger aw = mip_extent((uint32_t)mt.width, lv), ah = mip_extent((uint32_t)mt.height, lv);
         if (aw < pw) pw = aw; if (ah < ph) ph = ah;
@@ -19416,9 +19510,9 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
     }
     if (!any_cand_att || pw == NSUIntegerMax || !pw || !ph) return 0;
     if (R.rt.depth) {
-        if (R.rt.has_dview && R.rt.dview.set_format) return 0;
+        if (R.rt.has_dview && R.rt.dview.set_format) { g_dl_rej[3]++; return 0; }
         id<MTLTexture> dt = tex_mtl_replay(R.rt.depth);
-        if (!dt || !(dt.usage & MTLTextureUsageRenderTarget)) return 0;
+        if (!dt || !(dt.usage & MTLTextureUsageRenderTarget)) { g_dl_rej[3]++; return 0; }
         MTLPixelFormat dpf = dt.pixelFormat;
         int comb = dpf == MTLPixelFormatDepth32Float_Stencil8;
         if (comb || dpf == MTLPixelFormatDepth16Unorm || dpf == MTLPixelFormatDepth32Float) dfmt = (uint32_t)dpf;
@@ -19428,14 +19522,16 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
         NSUInteger aw = mip_extent((uint32_t)dt.width, lv), ah = mip_extent((uint32_t)dt.height, lv);
         if (aw < pw) pw = aw; if (ah < ph) ph = ah;
     }
-    if (R.has_sc && (R.sc.x > 0 || R.sc.y > 0 || (int64_t)R.sc.x + R.sc.w < (int64_t)pw || (int64_t)R.sc.y + R.sc.h < (int64_t)ph)) return 0;
+    if (R.has_sc && (R.sc.x > 0 || R.sc.y > 0 || (int64_t)R.sc.x + R.sc.w < (int64_t)pw || (int64_t)R.sc.y + R.sc.h < (int64_t)ph)) { g_dl_rej[2]++; return 0; }
     if (S.has_vp && !(isfinite(S.vp[0][0]) && isfinite(S.vp[0][1]) && isfinite(S.vp[0][2]) && isfinite(S.vp[0][3])
-                      && S.vp[0][0] <= 0.0f && S.vp[0][1] <= 0.0f && S.vp[0][0] + S.vp[0][2] >= (float)pw && S.vp[0][1] + S.vp[0][3] >= (float)ph)) return 0;
+                      && S.vp[0][0] <= 0.0f && S.vp[0][1] <= 0.0f && S.vp[0][2] > 0.0f && S.vp[0][3] > 0.0f
+                      && S.vp[0][0] + S.vp[0][2] >= (float)pw && S.vp[0][1] + S.vp[0][3] >= (float)ph)) { g_dl_rej[2]++; return 0; }
     uint8_t cand = 0;
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         if (!R.rt.color[i] || R.clear_c[i] || rt_dup_slot(&R.rt, i)) continue;
         const tex_t *t = R.rt.color[i];
         if (t->d.target == NVN_TEXTURE_TARGET_3D || t->d.samples > 1 || fmt_compressed(t->d.format)
+            || !t->pool || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)
             || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) continue;
         id<MTLTexture> mt = cmt[i];
         if (!mt || bcrt_is(mt) || !fam_is_valid(mt)) continue;
@@ -19443,45 +19539,45 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
         if (mip_extent((uint32_t)mt.width, lv) != pw || mip_extent((uint32_t)mt.height, lv) != ph) continue;
         if ((S.color.blend_en & (1u << i)) || ((S.chmask.mask >> (4 * i)) & 0xf) != 0xf || !((fs->rf.color_mask >> i) & 1)) continue;
         if (!fs->rf.omap_known) continue;   // require explicit channel output proof
-        unsigned need_ch = mtl_pf_chmask(mt.pixelFormat);
+        unsigned need_ch = mtl_pf_chmask((MTLPixelFormat)cfmt[i]);
         if (((fs->rf.omap >> (4 * i)) & need_ch) != need_ch) continue;
         cand |= (uint8_t)(1u << i);
     }
-    if (!cand) return 0;
-    if (draw_samples_rt(pr)) return 0;
+    if (!cand) { g_dl_rej[3]++; return 0; }
+    if (draw_samples_rt(pr)) { g_dl_rej[3]++; return 0; }
     // Guarantee the opening draw will not abort after opening a DontCare pass: verify the pipeline is already cached in g_pso and all streams bind_vbufs reads are mapped.
     pso_key pk; pso_key_fill(&pk, vs, fs, cfmt, dfmt, sfmt, samples, 0);
-    if (pull_conversion(vs, &pk) || !hm_get_id(&g_pso, &pk)) return 0;
+    if (pull_conversion(vs, &pk) || !hm_get_id(&g_pso, &pk)) { g_dl_rej[4]++; return 0; }
     for (unsigned m = vs_streams(&vs->rf); m; m &= m - 1) {
         int s = __builtin_ctz(m);
         if (s >= 16 || !S.vbuf[s].address) continue;
         void *mb; uint64_t mo, gpu; uint64_t sz = S.vbuf[s].size ? S.vbuf[s].size : 1;
-        if (!mtl_gpu_addr(S.vbuf[s].address, sz, &mb, &mo, &gpu)) return 0;
+        if (!mtl_gpu_addr(S.vbuf[s].address, sz, &mb, &mo, &gpu)) { g_dl_rej[5]++; return 0; }
     }
     // Locate the position attribute in CPU-visible, non-GPU-written vertex pool memory
     int nvn_a = -1;
     for (int k = 0; k < vs->rf.nv; k++) if (vs->rf.v[k].loc == (uint8_t)vs->rf.pos_attr) { nvn_a = vs->rf.v[k].nvn; break; }
-    if (nvn_a < 0 || nvn_a >= S.nattr || nvn_a >= 32) return 0;
+    if (nvn_a < 0 || nvn_a >= S.nattr || nvn_a >= 32) { g_dl_rej[5]++; return 0; }
     int st = S.attr[nvn_a].stream;
-    if (st < 0 || st >= 16 || S.stream[st].divisor != 0 || !S.vbuf[st].address || !S.vbuf[st].size) return 0;
+    if (st < 0 || st >= 16 || S.stream[st].divisor != 0 || !S.vbuf[st].address || !S.vbuf[st].size) { g_dl_rej[5]++; return 0; }
     int fmt = S.attr[nvn_a].fmt, ncomp = 0, is_half = 0;
     switch (fmt) {
         case 0x11: ncomp = 2; is_half = 1; break; case 0x16: ncomp = 2; break;
         case 0x1D: ncomp = 3; is_half = 1; break; case 0x22: ncomp = 3; break;
         case 0x29: ncomp = 4; is_half = 1; break; case 0x2E: ncomp = 4; break;
-        default: return 0;
+        default: g_dl_rej[5]++; return 0;
     }
     uint64_t idx[6] = {0};
     if (dw) {
         for (uint32_t k = 0; k < count; k++) idx[k] = (uint64_t)(uint32_t)dw->first + (uint64_t)k;
     } else {
-        if (!di->ibuf || (di->itype != 0 && di->itype != 1 && di->itype != 2)) return 0;
+        if (!di->ibuf || (di->itype != 0 && di->itype != 1 && di->itype != 2)) { g_dl_rej[5]++; return 0; }
         uint32_t isz = 1u << di->itype;
         uint64_t ib_bytes = (uint64_t)count * isz, ib_end = 0;
-        if (__builtin_add_overflow(di->ibuf, ib_bytes, &ib_end)) return 0;
+        if (__builtin_add_overflow(di->ibuf, ib_bytes, &ib_end)) { g_dl_rej[5]++; return 0; }
         void *imb; uint64_t imo; const uint8_t *ibase;
         if (pend_hits(di->ibuf, ib_bytes) || sbw_hits(di->ibuf, ib_end) || hw_sub_hits(di->ibuf, ib_end) || gw_live(di->ibuf, ib_end)
-            || !nvn_host_readable(di->ibuf, ib_bytes) || !mtl_addr(di->ibuf, ib_bytes, &imb, &imo) || !(ibase = [(__bridge id<MTLBuffer>)imb contents])) return 0;
+            || !nvn_host_readable(di->ibuf, ib_bytes) || !mtl_addr(di->ibuf, ib_bytes, &imb, &imo) || !(ibase = [(__bridge id<MTLBuffer>)imb contents])) { g_dl_rej[5]++; return 0; }
         const uint8_t *ip = ibase + imo;
         for (uint32_t k = 0; k < count; k++) {
             uint32_t raw_ix = 0;
@@ -19489,14 +19585,14 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
             else if (isz == 2) { uint16_t u16; memcpy(&u16, ip + (size_t)k * 2, 2); raw_ix = u16; }
             else { memcpy(&raw_ix, ip + (size_t)k * 4, 4); }
             if ((S.restart.on && raw_ix == S.restart.index)
-                || (di->itype == 1 && raw_ix == 0xffffu) || (di->itype == 2 && raw_ix == 0xffffffffu)) return 0;
+                || (di->itype == 1 && raw_ix == 0xffffu) || (di->itype == 2 && raw_ix == 0xffffffffu)) { g_dl_rej[5]++; return 0; }
             int64_t vi = (int64_t)raw_ix + (int64_t)di->base_vertex;
-            if (vi < 0 || vi > UINT32_MAX) return 0;
+            if (vi < 0 || vi > UINT32_MAX) { g_dl_rej[5]++; return 0; }
             idx[k] = (uint64_t)vi;
         }
     }
     void *vmb; uint64_t vmo; const uint8_t *vbase;
-    if (!mtl_addr(S.vbuf[st].address, S.vbuf[st].size, &vmb, &vmo) || !(vbase = [(__bridge id<MTLBuffer>)vmb contents])) return 0;
+    if (!mtl_addr(S.vbuf[st].address, S.vbuf[st].size, &vmb, &vmo) || !(vbase = [(__bridge id<MTLBuffer>)vmb contents])) { g_dl_rej[5]++; return 0; }
     uint64_t elem_bytes = (uint64_t)ncomp * (is_half ? 2u : 4u);
     int dzero = atomic_load(&g_depth_zero);
     float px[6] = {0}, py[6] = {0};
@@ -19506,9 +19602,9 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
             || __builtin_add_overflow((uint64_t)S.attr[nvn_a].offset, mul, &off)
             || off > S.vbuf[st].size || elem_bytes > S.vbuf[st].size - off
             || __builtin_add_overflow(S.vbuf[st].address, off, &va)
-            || __builtin_add_overflow(va, elem_bytes, &va_end)) return 0;
+            || __builtin_add_overflow(va, elem_bytes, &va_end)) { g_dl_rej[5]++; return 0; }
         if (pend_hits(va, elem_bytes) || sbw_hits(va, va_end) || hw_sub_hits(va, va_end) || gw_live(va, va_end)
-            || !nvn_host_readable(va, elem_bytes)) return 0;
+            || !nvn_host_readable(va, elem_bytes)) { g_dl_rej[5]++; return 0; }
         const uint8_t *vp = vbase + vmo + off;
         float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         if (is_half) {
@@ -19517,22 +19613,28 @@ static uint8_t dead_load_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di
             memcpy(v, vp, (size_t)elem_bytes);
         }
         float w = (vs->rf.pos_w1 || ncomp < 4) ? 1.0f : v[3];
-        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2]) || !isfinite(w) || w <= 0.0f) return 0;
-        if (!S.depth_clamp && (v[2] < (dzero ? 0.0f : -w) || v[2] > w)) return 0;
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2]) || !isfinite(w) || w <= 0.0f) { g_dl_rej[7]++; return 0; }
+        if (!S.depth_clamp && (v[2] < (dzero ? 0.0f : -w) || v[2] > w)) { g_dl_rej[7]++; return 0; }
         px[k] = v[0] / w; py[k] = v[1] / w;
-        if (!isfinite(px[k]) || !isfinite(py[k])) return 0;
+        if (!isfinite(px[k]) || !isfinite(py[k])) { g_dl_rej[7]++; return 0; }
     }
+    int y_flip = (vp_origin_ll() != 0) ^ (S.vp_sw[0][1] == 1);
+    int front_is_ccw = (S.poly.front == NVN_FRONT_FACE_CCW) != (g_queue_origin_ll != 0);
     if (prim == 4 && count == 3) {
+        if (!dl_tri_visible(dl_cross(px[0], py[0], px[1], py[1], px[2], py[2]), y_flip, front_is_ccw)) { g_dl_rej[6]++; return 0; }
         static const float corners[4][2] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f}};
-        for (int k = 0; k < 4; k++) if (!dl_pt_in_tri(corners[k][0], corners[k][1], px[0], py[0], px[1], py[1], px[2], py[2])) return 0;
+        for (int k = 0; k < 4; k++) if (!dl_pt_in_tri(corners[k][0], corners[k][1], px[0], py[0], px[1], py[1], px[2], py[2])) { g_dl_rej[7]++; return 0; }
         return cand;
     }
-    static const int strip_t0[3] = {0, 1, 2}, strip_t1[3] = {1, 2, 3};
+    static const int strip_t0[3] = {0, 1, 2}, strip_t1[3] = {2, 1, 3};   // odd strip triangle flips winding
     static const int quad_t0[3]  = {0, 1, 2}, quad_t1[3]  = {0, 2, 3};
     static const int list_t0[3]  = {0, 1, 2}, list_t1[3]  = {3, 4, 5};
     const int *t0 = prim == 5 ? strip_t0 : prim == 7 ? quad_t0 : list_t0;
     const int *t1 = prim == 5 ? strip_t1 : prim == 7 ? quad_t1 : list_t1;
-    return dl_quad_covers_ndc(px, py, t0, t1) ? cand : 0;
+    if (!dl_tri_visible(dl_cross(px[t0[0]], py[t0[0]], px[t0[1]], py[t0[1]], px[t0[2]], py[t0[2]]), y_flip, front_is_ccw)
+        || !dl_tri_visible(dl_cross(px[t1[0]], py[t1[0]], px[t1[1]], py[t1[1]], px[t1[2]], py[t1[2]]), y_flip, front_is_ccw)) { g_dl_rej[6]++; return 0; }
+    if (!dl_quad_covers_ndc(px, py, t0, t1)) { g_dl_rej[7]++; return 0; }
+    return cand;
 }
 // If this pass was opened with DontCare on any color slot (DM_NVN_DEAD_LOAD) and the opening draw aborts before encoding primitives,
 // close the pass immediately so sd_finish() emits MTLStoreActionDontCare and a later partial draw cannot persist uninitialized tile memory.
@@ -21455,9 +21557,12 @@ static void sub_cut(void) {
     uint64_t f = atomic_load(&g_cur_frame);
     static int seg_fb_mode = -1;
     if (seg_fb_mode < 0) { const char *e = getenv("DM_NVN_SEG_FB"); seg_fb_mode = e ? atoi(e) != 0 : !TARGET_OS_IPHONE; }
-    int need_fb = seg_fb_mode || g_npost > 0 || g_any_ts_report || rec_on() || rx_idle_fb_on() || !ts_on();
+    // With ts_on() active, segment boundaries are stamped directly into g_ts_heap by ts_boundary() and post_run() runs only in mtl_sub_commit()'s final handler,
+    // so mid-submission cuts do not need per-segment feedback handlers on iOS (DM_NVN_SEG_FB=0) even when timestamp reports are present.
+    int need_fb = seg_fb_mode || rec_on() || rx_idle_fb_on() || !ts_on();
     if (!need_fb) {
-        g_seg++;
+        uint32_t k = g_seg++;
+        if (seg_ts() && g_sclk && k < SEG_CLK_N && g_sclk->ncm < SEG_CLK_N) g_sclk->cm[g_sclk->ncm++] = (uint16_t)k;
         g_sub_cut_nofb = 1;
         cb_commit(nil, REC_CMT_NOW);
     } else {
